@@ -22,12 +22,18 @@ object LogBus {
     @Volatile
     var secretTokens: List<String> = emptyList()
 
+    private val ansiRegex = Regex("\u001B\\[[;\\d]*[ -/]*[@-~]")
     private val entries = CopyOnWriteArrayList<Entry>()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun add(msg: String, cat: String = CAT_UDP) {
-        var clean = msg.trim()
+        var clean = ansiRegex.replace(msg, "").trim()
         if (clean.isEmpty()) return
+
+        if (cat == CAT_UDP && clean.contains("Client configuration loaded") && clean.contains("[config:")) {
+            clean = "Client configuration loaded"
+        }
+
         if (redactSecrets) {
             for (token in secretTokens) {
                 if (token.length >= 3 && clean.contains(token, ignoreCase = true)) {

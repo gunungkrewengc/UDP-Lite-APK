@@ -27,7 +27,7 @@ jobs:
           chmod +x app/src/main/jniLibs/arm64-v8a/libhysteria.so
           ls -lh app/src/main/jniLibs/arm64-v8a/libhysteria.so
 
-      - name: Build libhev-socks5-tunnel.so (arm64-v8a)
+      - name: Build & Auto-Sync libhev-socks5-tunnel.so (arm64-v8a)
         run: |
           NDK_DIR=$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$NDK_DIR" ] || [ ! -x "$NDK_DIR/ndk-build" ]; then
@@ -37,26 +37,20 @@ jobs:
           rm -rf /tmp/sockstun
           git clone --recursive --depth 1 https://github.com/heiher/sockstun.git /tmp/sockstun
 
-          echo "=== Patching hev-jni.c -> hev/sockstun/TProxyService ==="
-          JNI_C=$(find /tmp/sockstun -name "hev-jni.c" | head -n 1)
-          if [ -n "$JNI_C" ]; then
-            sed -i 's|hev/htproxy|hev/sockstun|g' "$JNI_C"
-            grep -nE "PKGNAME|CLSNAME|TProxy|FindClass" "$JNI_C" || true
-          fi
+          echo "=== Auto-Sync hev-jni.c <-> TProxyService.java ==="
+          python3 .github/sync_tproxy.py /tmp/sockstun app/src/main/java/hev/sockstun/TProxyService.java
 
           "$NDK_DIR/ndk-build" -C /tmp/sockstun/app/src/main/jni \
             NDK_PROJECT_PATH=/tmp/sockstun/app/src/main \
-            APP_ABI=arm64-v8a \
-            "APP_CFLAGS+=-DPKGNAME=hev/sockstun -DCLSNAME=TProxyService" \
-            -j$(nproc)
+            APP_ABI=arm64-v8a -j$(nproc)
 
           cp /tmp/sockstun/app/src/main/libs/arm64-v8a/libhev-socks5-tunnel.so \
             app/src/main/jniLibs/arm64-v8a/
 
-          echo "=== Verifying JNI class string inside .so ==="
-          strings app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so | grep -E "TProxyService|TProxyStartService" || true
+          echo "=== Verifying JNI symbols inside .so ==="
+          strings app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so | grep -E "TProxy|sockstun" | head -n 20
           strings app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so | grep -q "hev/sockstun/TProxyService"
-          echo "VERIFIED: hev/sockstun/TProxyService OK"
+          echo "VERIFIED OK!"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -72,5 +66,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UDP-Lite-PingIP-v1.0.2-Turbo-arm64
+          name: UDP-Lite-PingIP-v1.0.5-arm64
           path: app/build/outputs/apk/release/app-release.apk

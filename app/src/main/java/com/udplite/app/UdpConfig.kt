@@ -8,8 +8,9 @@ data class UdpConfig(
     val account: String = "",
     val obfs: String = "",
     val enableDns: Boolean = true,
-    val dnsPrimary: String = "1.1.1.1",
-    val dnsSecondary: String = "8.8.8.8",
+    // Default Google DNS
+    val dnsPrimary: String = "8.8.8.8",
+    val dnsSecondary: String = "8.8.4.4",
     // UDP Tweak Settings (HTTP Custom style)
     val bufferSizeMb: Int = 2,
     val isMByte: Boolean = true,
@@ -99,7 +100,7 @@ data class UdpConfig(
         val bufMb = bufferSizeMb.coerceIn(1, 64)
         val connBytes = bufMb * 1024 * 1024
         val totalBytes = (bufMb * 4).coerceIn(4, 128) * 1024 * 1024
-        val cleanDns = dnsPrimary.trim().ifEmpty { "1.1.1.1" }
+        val cleanDns = dnsPrimary.trim().ifEmpty { "8.8.8.8" }
         val hasPortRange = parsed.server.substringAfter(':', "").contains('-')
 
         val root = JSONObject().apply {
@@ -116,6 +117,7 @@ data class UdpConfig(
             put("insecure", true)
             put("fast_open", true)
             put("disable_mtu_discovery", true)
+            put("quit_on_disconnect", false)
             if (hasPortRange) {
                 put("hop_interval", 15)
             }
@@ -125,7 +127,7 @@ data class UdpConfig(
                 put("resolver", "udp://$cleanDns:53")
             }
             put("retry", -1)
-            put("retry_interval", 2)
+            put("retry_interval", 1)
             put("socks5", JSONObject().apply {
                 put("listen", "127.0.0.1:$socksPort")
             })
@@ -150,8 +152,8 @@ data class UdpConfig(
                 account = p.getString("account", "") ?: "",
                 obfs = p.getString("obfs", "") ?: "",
                 enableDns = p.getBoolean("enableDns", true),
-                dnsPrimary = p.getString("dnsPrimary", "1.1.1.1") ?: "1.1.1.1",
-                dnsSecondary = p.getString("dnsSecondary", "8.8.8.8") ?: "8.8.8.8",
+                dnsPrimary = p.getString("dnsPrimary", "8.8.8.8") ?: "8.8.8.8",
+                dnsSecondary = p.getString("dnsSecondary", "8.8.4.4") ?: "8.8.4.4",
                 bufferSizeMb = p.getInt("bufferSizeMb", 2).coerceIn(1, 64),
                 isMByte = p.getBoolean("isMByte", true),
                 txValue = p.getInt("txValue", 40).coerceIn(1, 2000),
@@ -210,6 +212,8 @@ data class UdpConfig(
                 old.copy(
                     account = "",
                     obfs = "",
+                    dnsPrimary = "8.8.8.8",
+                    dnsSecondary = "8.8.4.4",
                     bufferSizeMb = 2,
                     isMByte = true,
                     txValue = 40,

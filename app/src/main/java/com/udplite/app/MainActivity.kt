@@ -98,6 +98,23 @@ class MainActivity : AppCompatActivity() {
     // Pending export options for SAF
     private var pendingExportOptions: ConfigCrypto.ExportOptions? = null
 
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        runOnUiThread {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                toast("Izin Shizuku disetujui!")
+                LogBus.add("Izin Shizuku berhasil diberikan", LogBus.CAT_PING)
+            } else {
+                toast("Izin Shizuku ditolak")
+            }
+        }
+    }
+
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread {
+            LogBus.add("Binder Shizuku terdeteksi aktif", LogBus.CAT_PING)
+        }
+    }
+
     @Volatile private var cachedCellIp: String = "-"
     private var uiTickCount = 0
     private val handler = Handler(Looper.getMainLooper())
@@ -144,6 +161,10 @@ class MainActivity : AppCompatActivity() {
         setupTabs()
         setupActions()
         loadAllFields()
+        try {
+            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+        } catch (_: Throwable) {}
 
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -320,13 +341,20 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnShizukuPerm).setOnClickListener {
             try {
                 if (!Shizuku.pingBinder()) {
-                    toast("Aplikasi Shizuku belum berjalan")
+                    try { rikka.shizuku.ShizukuProvider.requestBinderForNonProviderProcess(applicationContext) } catch (_: Throwable) {}
+                }
+                if (!Shizuku.pingBinder()) {
+                    toast("Binder Shizuku belum diterima. Buka app Shizuku dulu lalu coba lagi.")
+                } else if (Shizuku.isPreV11()) {
+                    toast("Versi Shizuku terlalu lama (minimal v11+)")
                 } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    toast("Izin Shizuku sudah aktif")
+                    toast("Shizuku aktif & izin sudah diberikan!")
+                } else if (Shizuku.shouldShowRequestPermissionRationale()) {
+                    toast("Beri izin UDP Lite di menu Authorized apps pada aplikasi Shizuku")
                 } else {
                     Shizuku.requestPermission(100)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 toast("Shizuku error: ${e.message}")
             }
         }
@@ -489,11 +517,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(48, 24, 48, 12)
         }
         val et1 = EditText(this).apply {
-            hint = "DNS 1 (mis. 1.1.1.1)"
+            hint = "DNS 1 (Default Google: 8.8.8.8)"
             setText(cfg.dnsPrimary)
         }
         val et2 = EditText(this).apply {
-            hint = "DNS 2 (mis. 8.8.8.8)"
+            hint = "DNS 2 (Default Google: 8.8.4.4)"
             setText(cfg.dnsSecondary)
         }
         box.addView(TextView(this).apply { text = "Primary DNS" })
@@ -506,7 +534,7 @@ class MainActivity : AppCompatActivity() {
             .setView(box)
             .setPositiveButton("Simpan") { _, _ ->
                 val updated = UdpConfig.load(this).copy(
-                    dnsPrimary = et1.text.toString().trim().ifEmpty { "1.1.1.1" },
+                    dnsPrimary = et1.text.toString().trim().ifEmpty { "8.8.8.8" },
                     dnsSecondary = et2.text.toString().trim()
                 )
                 UdpConfig.save(this, updated)
@@ -752,7 +780,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAboutDialog() {
         AlertDialog.Builder(this)
-            .setTitle("UDP Lite v1.0.2-Turbo + PingIP v4.7")
+            .setTitle("UDP Lite v1.0.5 + PingIP v4.7")
             .setMessage(
                 "Aplikasi gabungan super ringan bebas iklan:\n\n" +
                     "• Engine UDP: Hysteria v1.3.5 Core (MTU 1500 standar)\n" +
@@ -885,6 +913,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         handler.post(uiTicker)
+    }
+
+    override fun onDestroy() {
+        try {
+            Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+            Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        } catch (_: Throwable) {}
+        super.onDestroy()
     }
 
     override fun onPause() {

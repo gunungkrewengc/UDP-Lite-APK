@@ -21,6 +21,9 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import rikka.shizuku.Shizuku
+import java.io.BufferedReader
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -34,6 +37,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 class PingService : Service() {
 
@@ -71,9 +76,9 @@ class PingService : Service() {
                     val oldIp = NetworkUtils.getCellularIpv4()
                     LogBus.add("Tes Mode Pesawat (${cfg.execMode}) | IP awal: $oldIp", LogBus.CAT_PING)
                     val newIp = toggleAirplaneAndWait(cfg, oldIp)
-                    LogBus.add("Tes selesai | IP baru: $newIp", LogBus.CAT_PING)
+                    LogBus.add("Tes selesai | IP baru: $newIp (VPN tetap aktif)", LogBus.CAT_PING)
                     if (UdpVpnService.isRunning) {
-                        UdpVpnService.notifyNetworkRestored(newIp)
+                        UdpVpnService.notifyNewIp(newIp)
                     }
                 }.start()
                 if (!isRunning) stopSelf()
@@ -115,7 +120,8 @@ class PingService : Service() {
             bindShizukuIfReady()
         }
 
-        LogBus.add("PingIP v4.7 aktif (${cfg0.execMode} | ${cfg0.pingMethod} | IP: $currentIp)", LogBus.CAT_PING)
+        val routeInfo = if (UdpVpnService.isRunning) "via Tunnel SOCKS5" else "Direct"
+        LogBus.add("PingIP v4.7 aktif (${cfg0.execMode} | ${cfg0.pingMethod} | $routeInfo | IP: $currentIp)", LogBus.CAT_PING)
 
         workerThread = Thread({
             var consecutiveToggles = 0
@@ -162,16 +168,16 @@ class PingService : Service() {
                         }
 
                         val oldIp = currentIp
-                        statusText = "Toggle Mode Pesawat..."
-                        updateNotification("Mode Pesawat aktif...")
+                        statusText = "Mode Pesawat -> Tunggu IP baru..."
+                        updateNotification("Mode Pesawat • Menunggu IP baru...")
                         val newIp = toggleAirplaneAndWait(cfg, oldIp)
                         currentIp = newIp
                         failCount = 0
                         toggleCount++
                         consecutiveToggles++
-                        LogBus.add("Refresh IP #$toggleCount: $oldIp -> $newIp", LogBus.CAT_PING)
+                        LogBus.add("Refresh IP #$toggleCount: $oldIp -> $newIp (VPN standby tanpa rekonek)", LogBus.CAT_PING)
                         if (UdpVpnService.isRunning) {
-                            UdpVpnService.notifyNetworkRestored(newIp)
+                            UdpVpnService.notifyNewIp(newIp)
                         }
                     } else {
                         sleepSafe((cfg.intervalSec * 1000).toLong().coerceAtLeast(200L))
@@ -198,7 +204,7 @@ class PingService : Service() {
                 if (prefixes.any { ip.startsWith(it) }) {
                     LogBus.add("IP Hunter COCOK! IP ditemukan: $ip", LogBus.CAT_PING)
                     if (UdpVpnService.isRunning) {
-                        UdpVpnService.notifyNetworkRestored(ip)
+                        UdpVpnService.notifyNewIp(ip)
                     }
                     break
                 }
@@ -209,7 +215,7 @@ class PingService : Service() {
                 if (prefixes.any { nextIp.startsWith(it) }) {
                     LogBus.add("IP Hunter BERHASIL! IP baru: $nextIp", LogBus.CAT_PING)
                     if (UdpVpnService.isRunning) {
-                        UdpVpnService.notifyNetworkRestored(nextIp)
+                        UdpVpnService.notifyNewIp(nextIp)
                     }
                     break
                 }
@@ -221,30 +227,141 @@ class PingService : Service() {
 
     private fun runPingCheckWithHardTimeout(cfg: PingConfig): Triple<Boolean, Long, String> {
         val timeoutMs = (cfg.timeoutSec * 1000).toInt().coerceAtLeast(300)
-        val primary = runSingleHardTimeout(cfg.targetPrimary, cfg.pingMethod, timeoutMs)
+        val viaTunnel = UdpVpnService.isRunning
+        val primary = runSingleHardTimeout(cfg.targetPrimary, cfg.pingMethod, timeoutMs, viaTunnel)
         if (primary.first) return primary
         if (cfg.targetBackup.isNotEmpty()) {
-            val backup = runSingleHardTimeout(cfg.targetBackup, cfg.pingMethod, timeoutMs)
+            val backup = runSingleHardTimeout(cfg.targetBackup, cfg.pingMethod, timeoutMs, viaTunnel)
             if (backup.first) return backup
         }
         return primary
     }
 
-    private fun runSingleHardTimeout(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
-        val fut = probePool.submit(Callable { testSingleTarget(rawTarget, method, timeoutMs) })
+    private fun runSingleHardTimeout(
+        rawTarget: String,
+        method: String,
+        timeoutMs: Int,
+        viaTunnel: Boolean
+    ): Triple<Boolean, Long, String> {
+        val fut = probePool.submit(Callable {
+            if (viaTunnel) testTargetViaSocks5(rawTarget, method, timeoutMs)
+            else testTargetDirect(rawTarget, method, timeoutMs)
+        })
         return try {
-            // Hard timeout mencegah DNS hang memblokir PingIP lebih lama dari timeoutSec
             fut.get(timeoutMs + 250L, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
             fut.cancel(true)
-            Triple(false, -1L, "HARD_TIMEOUT")
+            Triple(false, -1L, if (viaTunnel) "TUN_TIMEOUT" else "HARD_TIMEOUT")
         } catch (e: Exception) {
             fut.cancel(true)
             Triple(false, -1L, e.javaClass.simpleName)
         }
     }
 
-    private fun testSingleTarget(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
+    private fun testTargetViaSocks5(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
+        val start = System.currentTimeMillis()
+        val clean = rawTarget.trim()
+        val isHttps = method == PingConfig.PING_HTTPS_HEAD || clean.startsWith("https://")
+        val noProto = clean.removePrefix("https://").removePrefix("http://")
+        val hostPort = noProto.substringBefore("/")
+        val path = if (noProto.contains("/")) "/" + noProto.substringAfter("/") else "/"
+        val host = hostPort.substringBefore(":")
+        val defaultPort = when {
+            method == PingConfig.PING_TCP_443 -> 443
+            isHttps -> 443
+            else -> 80
+        }
+        val port = hostPort.substringAfter(":", defaultPort.toString()).toIntOrNull() ?: defaultPort
+
+        return try {
+            val rawSock = openSocks5Socket(UdpVpnService.SOCKS_PORT, host, port, timeoutMs)
+            rawSock.use { sock ->
+                sock.soTimeout = timeoutMs
+                if (method == PingConfig.PING_TCP_443) {
+                    return Triple(true, System.currentTimeMillis() - start, "TUN-TCP:$port")
+                }
+
+                val ioSock: Socket = if (isHttps) {
+                    val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+                    (sf.createSocket(sock, host, port, true) as SSLSocket).apply {
+                        soTimeout = timeoutMs
+                        startHandshake()
+                    }
+                } else {
+                    sock
+                }
+
+                val verb = if (method == PingConfig.PING_HTTPS_HEAD) "HEAD" else "GET"
+                val req = "$verb $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: PingIP/4.7\r\nConnection: close\r\n\r\n"
+                ioSock.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
+                ioSock.getOutputStream().flush()
+
+                val statusLine = BufferedReader(InputStreamReader(ioSock.getInputStream())).readLine() ?: ""
+                val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+                val ok = code in 200..399
+                Triple(ok, System.currentTimeMillis() - start, "TUN-HTTP $code")
+            }
+        } catch (e: Exception) {
+            Triple(false, -1L, "TUN:${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun openSocks5Socket(socksPort: Int, host: String, port: Int, timeoutMs: Int): Socket {
+        val s = Socket()
+        s.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
+        s.soTimeout = timeoutMs
+        val out = s.getOutputStream()
+        val inp = s.getInputStream()
+
+        out.write(byteArrayOf(0x05, 0x01, 0x00))
+        out.flush()
+        val greet = ByteArray(2)
+        readExact(inp, greet)
+        if (greet[0].toInt() != 5 || greet[1].toInt() != 0) {
+            s.close()
+            error("SOCKS5_AUTH")
+        }
+
+        val hostBytes = host.toByteArray(Charsets.UTF_8)
+        val req = ByteArray(4 + 1 + hostBytes.size + 2)
+        req[0] = 0x05
+        req[1] = 0x01
+        req[2] = 0x00
+        req[3] = 0x03
+        req[4] = hostBytes.size.toByte()
+        System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+        req[5 + hostBytes.size] = ((port shr 8) and 0xFF).toByte()
+        req[6 + hostBytes.size] = (port and 0xFF).toByte()
+        out.write(req)
+        out.flush()
+
+        val respHead = ByteArray(4)
+        readExact(inp, respHead)
+        if (respHead[1].toInt() != 0) {
+            s.close()
+            error("SOCKS5_ERR_${respHead[1]}")
+        }
+        when (respHead[3].toInt()) {
+            1 -> readExact(inp, ByteArray(6))
+            3 -> {
+                val len = inp.read()
+                if (len > 0) readExact(inp, ByteArray(len + 2))
+            }
+            4 -> readExact(inp, ByteArray(18))
+        }
+        return s
+    }
+
+    private fun readExact(inp: InputStream, buf: ByteArray) {
+        var off = 0
+        while (off < buf.size) {
+            val r = inp.read(buf, off, buf.size - off)
+            if (r == -1) error("EOF")
+            off += r
+        }
+    }
+
+    private fun testTargetDirect(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
         val start = System.currentTimeMillis()
         return try {
             val clean = rawTarget.trim()
@@ -404,7 +521,7 @@ class PingService : Service() {
     private fun bindShizukuIfReady() {
         try {
             if (!Shizuku.pingBinder()) {
-                LogBus.add("Shizuku service tidak berjalan", LogBus.CAT_PING)
+                LogBus.add("Shizuku binder belum aktif (buka app Shizuku & pastikan berjalan)", LogBus.CAT_PING)
                 return
             }
             if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {

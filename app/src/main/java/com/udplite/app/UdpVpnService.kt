@@ -33,6 +33,7 @@ class UdpVpnService : VpnService() {
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private val stopping = AtomicBoolean(false)
     private val coreGeneration = AtomicInteger(0)
+    @Volatile private var currentDisplaySrv: String = ""
     @Volatile private var lostOnce = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -80,6 +81,7 @@ class UdpVpnService : VpnService() {
         LogBus.secretTokens = if (cfg.lockedAccount) cfg.secretList() else emptyList()
 
         val displaySrv = if (cfg.lockedAccount) "[LOCKED SERVER]" else parsed.server
+        currentDisplaySrv = displaySrv
 
         createNotificationChannel()
         startForegroundSafe(buildNotification("Menghubungkan ke $displaySrv..."))
@@ -95,9 +97,7 @@ class UdpVpnService : VpnService() {
                 hyJsonFile.writeText(cfg.toHysteriaJson(SOCKS_PORT))
                 hyJsonFile.setReadable(true, true)
 
-                val tproxyFile = File(filesDir, "tproxy.conf")
-                tproxyFile.writeText(
-                    """
+                val tproxyYaml = """
                     tunnel:
                       mtu: ${cfg.mtu}
                       ipv4: 10.10.10.2
@@ -113,8 +113,9 @@ class UdpVpnService : VpnService() {
                       tcp-read-write-timeout: 300000
                       udp-read-write-timeout: 60000
                       log-level: error
-                    """.trimIndent()
-                )
+                """.trimIndent()
+                val tproxyFile = File(filesDir, "tproxy.conf")
+                tproxyFile.writeText(tproxyYaml)
 
                 startHysteriaProcess(hyJsonFile)
                 waitForLocalSocksReady(SOCKS_PORT, 1800L)
@@ -126,14 +127,15 @@ class UdpVpnService : VpnService() {
                     .addRoute("0.0.0.0", 0)
 
                 if (cfg.enableDns) {
-                    val d1 = cfg.dnsPrimary.trim().ifEmpty { "1.1.1.1" }
+                    val d1 = cfg.dnsPrimary.trim().ifEmpty { "8.8.8.8" }
                     val d2 = cfg.dnsSecondary.trim()
                     builder.addDnsServer(d1)
                     if (d2.isNotEmpty() && d2 != d1) {
                         try { builder.addDnsServer(d2) } catch (_: Throwable) {}
                     }
                 } else {
-                    builder.addDnsServer("1.1.1.1")
+                    builder.addDnsServer("8.8.8.8")
+                    try { builder.addDnsServer("8.8.4.4") } catch (_: Throwable) {}
                 }
 
                 try {
@@ -156,9 +158,9 @@ class UdpVpnService : VpnService() {
                 }
                 tunInterface = pfd
 
-                TProxyService.TProxyStartService(tproxyFile.absolutePath, pfd.fd)
+                TProxyService.startSafe(tproxyFile.absolutePath, tproxyYaml, pfd.fd)
                 statusText = "Terhubung ($displaySrv)"
-                LogBus.add("tun0 aktif (MTU=${cfg.mtu}) -> SOCKS5 127.0.0.1:$SOCKS_PORT", LogBus.CAT_UDP)
+                LogBus.add("tun0 aktif (MTU=${cfg.mtu}, DNS=${cfg.dnsPrimary}) -> SOCKS5 127.0.0.1:$SOCKS_PORT", LogBus.CAT_UDP)
                 updateNotification("Aktif • $displaySrv")
 
                 ShareNetManager.applyFromConfig(cfg, SOCKS_PORT)
@@ -211,9 +213,8 @@ class UdpVpnService : VpnService() {
                     var line: String?
                     while (reader.readLine().also { line = it } != null) {
                         val text = line ?: continue
-                        // Filter log request per-koneksi agar CPU ringan saat trafik kencang
                         if (text.contains("TCP request") || text.contains("UDP request") ||
-                            text.contains("TCP error") && text.contains("EOF")
+                            (text.contains("TCP error") && text.contains("EOF"))
                         ) {
                             continue
                         }
@@ -222,10 +223,10 @@ class UdpVpnService : VpnService() {
                 }
             } catch (_: Throwable) {
             }
-            // Watchdog: jika proses mati tak terduga pada generasi aktif, auto-restart
+            // Pengaman hanya jika biner crash tak terduga (tidak dipicu saat Mode Pesawat)
             if (!stopping.get() && isRunning && coreGeneration.get() == myGen) {
-                LogBus.add("Core UDP terhenti, watchdog merestart dalam 1.5s...", LogBus.CAT_UDP)
-                try { Thread.sleep(1500) } catch (_: InterruptedException) {}
+                LogBus.add("Core UDP keluar tak terduga, menghidupkan ulang...", LogBus.CAT_UDP)
+                try { Thread.sleep(1000) } catch (_: InterruptedException) {}
                 if (!stopping.get() && isRunning && coreGeneration.get() == myGen) {
                     try {
                         val cfg = UdpConfig.load(this@UdpVpnService)
@@ -234,31 +235,18 @@ class UdpVpnService : VpnService() {
                         }
                         startHysteriaProcess(configFile)
                     } catch (e: Throwable) {
-                        LogBus.add("Watchdog restart gagal: ${e.message}", LogBus.CAT_UDP)
+                        LogBus.add("Watchdog gagal: ${e.message}", LogBus.CAT_UDP)
                     }
                 }
             }
         }, "Hysteria-Reader-$myGen").start()
     }
 
-    fun restartCoreOnNewIp(newIp: String) {
+    // Hanya memperbarui label IP & status — TIDAK memutus VPN dan TIDAK merestart UDP/tunnel
+    fun onNewIpDetected(newIp: String) {
         if (!isRunning || stopping.get()) return
-        Thread {
-            try {
-                val cfg = UdpConfig.load(this)
-                val hyJsonFile = File(filesDir, "hysteria.json")
-                if (!hyJsonFile.exists()) {
-                    hyJsonFile.writeText(cfg.toHysteriaJson(SOCKS_PORT))
-                }
-                LogBus.add("IP baru ($newIp) -> Restart instan core UDP", LogBus.CAT_UDP)
-                startHysteriaProcess(hyJsonFile)
-                val srv = if (cfg.lockedAccount) "[LOCKED SERVER]" else (cfg.parseAccount()?.server ?: "")
-                statusText = "Terhubung ($srv)"
-                updateNotification("Aktif • $srv • IP $newIp")
-            } catch (e: Throwable) {
-                LogBus.add("Gagal restart core: ${e.message}", LogBus.CAT_UDP)
-            }
-        }.start()
+        statusText = "Terhubung ($currentDisplaySrv)"
+        updateNotification("Aktif • $currentDisplaySrv • IP $newIp")
     }
 
     private fun registerNetworkWatcher() {
@@ -272,28 +260,19 @@ class UdpVpnService : VpnService() {
             override fun onLost(network: Network) {
                 if (isRunning && !stopping.get()) {
                     lostOnce = true
-                    val cfg = UdpConfig.load(this@UdpVpnService)
-                    if (cfg.keepVpnService) {
-                        LogBus.add("Jaringan fisik terputus (Keep VPNService menahan tun0)...", LogBus.CAT_UDP)
-                        statusText = "Menunggu jaringan (tun0 standby)..."
-                    } else {
-                        LogBus.add("Jaringan terputus, menghentikan tunnel...", LogBus.CAT_UDP)
-                        stopTunnel()
-                    }
+                    // VPN, tun0, dan core UDP tetap hidup (tidak disconnect), hanya menunggu IP baru
+                    LogBus.add("Mode Pesawat / jaringan hilang — VPN & UDP tetap aktif menunggu IP baru...", LogBus.CAT_UDP)
+                    statusText = "Menunggu IP baru (VPN tetap aktif)..."
+                    updateNotification("Menunggu IP baru • $currentDisplaySrv")
                 }
             }
 
             override fun onAvailable(network: Network) {
                 if (isRunning && !stopping.get() && lostOnce) {
                     lostOnce = false
-                    Thread {
-                        try {
-                            Thread.sleep(350)
-                            if (isRunning && !stopping.get()) {
-                                restartCoreOnNewIp(NetworkUtils.getCellularIpv4())
-                            }
-                        } catch (_: Throwable) {}
-                    }.start()
+                    val ip = NetworkUtils.getCellularIpv4()
+                    LogBus.add("IP baru masuk ($ip) — lanjut langsung tanpa disconnect/rekonek VPN", LogBus.CAT_UDP)
+                    onNewIpDetected(ip)
                 }
             }
         }
@@ -327,7 +306,7 @@ class UdpVpnService : VpnService() {
         }
         netCallback = null
 
-        try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+        try { TProxyService.stopSafe() } catch (_: Throwable) {}
         try { hysteriaProcess?.destroy() } catch (_: Throwable) {}
         hysteriaProcess = null
         try { tunInterface?.close() } catch (_: Throwable) {}
@@ -422,14 +401,14 @@ class UdpVpnService : VpnService() {
         @Volatile var statusText: String = "Terputus"
         @Volatile private var activeInstance: UdpVpnService? = null
 
-        fun notifyNetworkRestored(newIp: String) {
-            activeInstance?.restartCoreOnNewIp(newIp)
+        fun notifyNewIp(newIp: String) {
+            activeInstance?.onNewIpDetected(newIp)
         }
 
         fun getTrafficStats(): Pair<Long, Long> {
             return try {
                 if (!isRunning) return 0L to 0L
-                val s = TProxyService.TProxyGetStats()
+                val s = TProxyService.getStatsSafe()
                 if (s != null && s.size >= 4) s[1] to s[3] else 0L to 0L
             } catch (_: Throwable) {
                 0L to 0L

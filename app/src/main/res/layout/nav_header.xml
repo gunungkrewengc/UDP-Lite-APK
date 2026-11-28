@@ -1,24 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="136dp"
+    android:layout_height="156dp"
     android:background="@color/toolbar_dark"
     android:gravity="bottom"
     android:orientation="vertical"
     android:padding="16dp">
 
+    <ImageView
+        android:layout_width="60dp"
+        android:layout_height="60dp"
+        android:contentDescription="UDP Lite Logo"
+        android:src="@mipmap/ic_launcher_round" />
+
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
         android:text="UDP Lite"
         android:textColor="@color/accent_cyan"
-        android:textSize="22sp"
+        android:textSize="20sp"
         android:textStyle="bold" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="2dp"
         android:text="UDP Custom + PingIP v4.7"
         android:textColor="@color/text_secondary"
         android:textSize="12sp" />
