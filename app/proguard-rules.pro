@@ -1,0 +1,5 @@
+-keep class hev.sockstun.TProxyService { *; }
+-keep class com.udplite.app.ShellUserService { *; }
+-keep class com.udplite.app.IShellService { *; }
+-keep class com.udplite.app.IShellService$** { *; }
+-keep class rikka.shizuku.** { *; }

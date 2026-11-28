@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:title="Connection">
+        <menu>
+            <item
+                android:id="@+id/nav_udp_tweak"
+                android:title="UDP Tweak Settings" />
+            <item
+                android:id="@+id/nav_vpn_settings"
+                android:title="VPN Settings (MTU &amp; Filter)" />
+            <item
+                android:id="@+id/nav_sharenet"
+                android:title="ShareNet (Hotspot / PSS)" />
+        </menu>
+    </item>
+    <item android:title="Tool">
+        <menu>
+            <item
+                android:id="@+id/nav_dns_custom"
+                android:title="DNS Custom" />
+            <item
+                android:id="@+id/nav_ip_hunter"
+                android:title="Mobile IP Hunter" />
+            <item
+                android:id="@+id/nav_apn"
+                android:title="APN Settings" />
+            <item
+                android:id="@+id/nav_battery"
+                android:title="Battery Optimization" />
+            <item
+                android:id="@+id/nav_about"
+                android:title="About" />
+        </menu>
+    </item>
+</menu>
