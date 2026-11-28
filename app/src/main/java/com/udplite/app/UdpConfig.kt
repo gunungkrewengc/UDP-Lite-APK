@@ -15,7 +15,7 @@ data class UdpConfig(
     val isMByte: Boolean = true,
     val txValue: Int = 40,
     val rxValue: Int = 40,
-    // VPN & Utility
+    // VPN & Utility (MTU 1500 = standar HTTP Custom)
     val mtu: Int = 1500,
     val keepVpnService: Boolean = true,
     val wakeLock: Boolean = true,
@@ -64,7 +64,7 @@ data class UdpConfig(
     fun tweakSummary(): String {
         if (lockedTweak) return "UDP Tweak: Terkunci (Locked)"
         val unit = if (isMByte) "MByte" else "Mbit"
-        return "Buf: ${bufferSizeMb}MB | TX: $txValue $unit | RX: $rxValue $unit"
+        return "Buf: ${bufferSizeMb}MB | TX: $txValue $unit | RX: $rxValue $unit | MTU: $mtu"
     }
 
     fun isExpired(): Boolean {
@@ -100,6 +100,7 @@ data class UdpConfig(
         val connBytes = bufMb * 1024 * 1024
         val totalBytes = (bufMb * 4).coerceIn(4, 128) * 1024 * 1024
         val cleanDns = dnsPrimary.trim().ifEmpty { "1.1.1.1" }
+        val hasPortRange = parsed.server.substringAfter(':', "").contains('-')
 
         val root = JSONObject().apply {
             put("server", parsed.server)
@@ -114,6 +115,10 @@ data class UdpConfig(
             }
             put("insecure", true)
             put("fast_open", true)
+            put("disable_mtu_discovery", true)
+            if (hasPortRange) {
+                put("hop_interval", 15)
+            }
             put("recv_window_conn", connBytes)
             put("recv_window", totalBytes)
             if (enableDns) {
@@ -209,6 +214,7 @@ data class UdpConfig(
                     isMByte = true,
                     txValue = 40,
                     rxValue = 40,
+                    mtu = 1500,
                     lockedAccount = false,
                     lockedTweak = false,
                     configNote = "",

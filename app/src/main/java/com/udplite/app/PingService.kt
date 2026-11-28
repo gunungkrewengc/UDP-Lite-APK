@@ -12,6 +12,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -21,18 +22,25 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import rikka.shizuku.Shizuku
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class PingService : Service() {
 
     private var workerThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val stopping = AtomicBoolean(false)
+    private val probePool: ExecutorService = Executors.newCachedThreadPool()
 
     private var shellService: IShellService? = null
     private var shizukuBound = false
@@ -107,7 +115,7 @@ class PingService : Service() {
             bindShizukuIfReady()
         }
 
-        LogBus.add("PingIP v4.7 dimulai (${cfg0.execMode} | ${cfg0.pingMethod} | IP: $currentIp)", LogBus.CAT_PING)
+        LogBus.add("PingIP v4.7 aktif (${cfg0.execMode} | ${cfg0.pingMethod} | IP: $currentIp)", LogBus.CAT_PING)
 
         workerThread = Thread({
             var consecutiveToggles = 0
@@ -122,7 +130,7 @@ class PingService : Service() {
                     continue
                 }
 
-                val (ok, ms, detail) = runPingCheck(cfg)
+                val (ok, ms, detail) = runPingCheckWithHardTimeout(cfg)
                 if (ok) {
                     failCount = 0
                     consecutiveToggles = 0
@@ -211,14 +219,29 @@ class PingService : Service() {
         }, "IP-Hunter").start()
     }
 
-    private fun runPingCheck(cfg: PingConfig): Triple<Boolean, Long, String> {
-        val primary = testSingleTarget(cfg.targetPrimary, cfg.pingMethod, (cfg.timeoutSec * 1000).toInt())
+    private fun runPingCheckWithHardTimeout(cfg: PingConfig): Triple<Boolean, Long, String> {
+        val timeoutMs = (cfg.timeoutSec * 1000).toInt().coerceAtLeast(300)
+        val primary = runSingleHardTimeout(cfg.targetPrimary, cfg.pingMethod, timeoutMs)
         if (primary.first) return primary
         if (cfg.targetBackup.isNotEmpty()) {
-            val backup = testSingleTarget(cfg.targetBackup, cfg.pingMethod, (cfg.timeoutSec * 1000).toInt())
+            val backup = runSingleHardTimeout(cfg.targetBackup, cfg.pingMethod, timeoutMs)
             if (backup.first) return backup
         }
         return primary
+    }
+
+    private fun runSingleHardTimeout(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
+        val fut = probePool.submit(Callable { testSingleTarget(rawTarget, method, timeoutMs) })
+        return try {
+            // Hard timeout mencegah DNS hang memblokir PingIP lebih lama dari timeoutSec
+            fut.get(timeoutMs + 250L, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            fut.cancel(true)
+            Triple(false, -1L, "HARD_TIMEOUT")
+        } catch (e: Exception) {
+            fut.cancel(true)
+            Triple(false, -1L, e.javaClass.simpleName)
+        }
     }
 
     private fun testSingleTarget(rawTarget: String, method: String, timeoutMs: Int): Triple<Boolean, Long, String> {
@@ -231,6 +254,7 @@ class PingService : Service() {
                     val host = hostPort.substringBefore(":")
                     val port = hostPort.substringAfter(":", "443").toIntOrNull() ?: 443
                     Socket().use { s ->
+                        s.soTimeout = timeoutMs
                         s.connect(InetSocketAddress(host, port), timeoutMs)
                     }
                     Triple(true, System.currentTimeMillis() - start, "TCP:$port")
@@ -249,6 +273,7 @@ class PingService : Service() {
                         readTimeout = timeoutMs
                         useCaches = false
                         instanceFollowRedirects = false
+                        setRequestProperty("Connection", "close")
                     }
                     val code = conn.responseCode
                     conn.disconnect()
@@ -262,13 +287,21 @@ class PingService : Service() {
     }
 
     private fun toggleAirplaneAndWait(cfg: PingConfig, oldIp: String): String {
+        val cmdOn = "(cmd connectivity airplane-mode enable 2>/dev/null || (settings put global airplane_mode_on 1 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true))"
+        val cmdOff = "(cmd connectivity airplane-mode disable 2>/dev/null || (settings put global airplane_mode_on 0 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false))"
+
         when (cfg.execMode) {
             PingConfig.MODE_ROOT -> {
-                execAirplaneRoot(true)
-                if (cfg.airplaneDelaySec > 0.0) {
+                if (cfg.airplaneDelaySec <= 0.0) {
+                    val (ok, out) = PersistentRootShell.exec("$cmdOn; $cmdOff", 6000)
+                    if (!ok) LogBus.add("Root toggle gagal: $out", LogBus.CAT_PING)
+                } else {
+                    val (ok1, out1) = PersistentRootShell.exec(cmdOn, 4500)
+                    if (!ok1) LogBus.add("Root airplane ON gagal: $out1", LogBus.CAT_PING)
                     sleepSafe((cfg.airplaneDelaySec * 1000).toLong())
+                    val (ok2, out2) = PersistentRootShell.exec(cmdOff, 4500)
+                    if (!ok2) LogBus.add("Root airplane OFF gagal: $out2", LogBus.CAT_PING)
                 }
-                execAirplaneRoot(false)
             }
             PingConfig.MODE_SHIZUKU -> {
                 if (!shizukuBound || shellService == null) {
@@ -278,9 +311,13 @@ class PingService : Service() {
                 val svc = shellService
                 if (svc != null) {
                     try {
-                        svc.exec("cmd connectivity airplane-mode enable || (settings put global airplane_mode_on 1 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true)")
-                        if (cfg.airplaneDelaySec > 0.0) sleepSafe((cfg.airplaneDelaySec * 1000).toLong())
-                        svc.exec("cmd connectivity airplane-mode disable || (settings put global airplane_mode_on 0 && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false)")
+                        if (cfg.airplaneDelaySec <= 0.0) {
+                            svc.exec("$cmdOn; $cmdOff")
+                        } else {
+                            svc.exec(cmdOn)
+                            sleepSafe((cfg.airplaneDelaySec * 1000).toLong())
+                            svc.exec(cmdOff)
+                        }
                     } catch (e: Exception) {
                         LogBus.add("Shizuku exec error: ${e.message}", LogBus.CAT_PING)
                     }
@@ -305,21 +342,29 @@ class PingService : Service() {
         }
     }
 
-    private fun execAirplaneRoot(enable: Boolean) {
-        val state = if (enable) "enable" else "disable"
-        val bit = if (enable) "1" else "0"
-        val boolStr = if (enable) "true" else "false"
-        val cmd = "cmd connectivity airplane-mode $state 2>/dev/null || (settings put global airplane_mode_on $bit && am broadcast -a android.intent.action.AIRPLANE_MODE --ez state $boolStr)"
-        val (ok, out) = PersistentRootShell.exec(cmd, 4500)
-        if (!ok) LogBus.add("Root airplane $state gagal: $out", LogBus.CAT_PING)
-    }
-
     private fun waitForNewCellularIp(oldIp: String, maxWaitSec: Double, stabilizeSec: Double): String {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val latch = CountDownLatch(1)
+        val callbackIp = AtomicReference<String>("-")
+
         val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                for (la in linkProperties.linkAddresses) {
+                    val addr = la.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        callbackIp.set(ip)
+                        if (oldIp == "-" || ip != oldIp) {
+                            latch.countDown()
+                        }
+                        break
+                    }
+                }
+            }
+
             override fun onAvailable(network: Network) {
-                latch.countDown()
+                val lp = try { cm.getLinkProperties(network) } catch (_: Exception) { null }
+                if (lp != null) onLinkPropertiesChanged(network, lp)
             }
         }
         val req = NetworkRequest.Builder()
@@ -334,13 +379,14 @@ class PingService : Service() {
         var foundIp = "-"
         try {
             while (!stopping.get() && System.currentTimeMillis() < deadline) {
-                latch.await(350, TimeUnit.MILLISECONDS)
-                val nowIp = NetworkUtils.getCellularIpv4()
+                latch.await(250, TimeUnit.MILLISECONDS)
+                val cbIp = callbackIp.get()
+                val nowIp = if (cbIp != "-") cbIp else NetworkUtils.getCellularIpv4()
                 if (nowIp != "-" && (oldIp == "-" || nowIp != oldIp)) {
                     foundIp = nowIp
                     break
                 }
-                if (nowIp != "-" && System.currentTimeMillis() > deadline - 3000) {
+                if (nowIp != "-" && System.currentTimeMillis() > deadline - 2500) {
                     foundIp = nowIp
                     break
                 }
@@ -393,13 +439,14 @@ class PingService : Service() {
             shellService = null
         }
         releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         stopSelf()
         LogBus.add("PingIP dihentikan.", LogBus.CAT_PING)
     }
 
     override fun onDestroy() {
         stopMonitor()
+        try { probePool.shutdownNow() } catch (_: Exception) {}
         super.onDestroy()
     }
 

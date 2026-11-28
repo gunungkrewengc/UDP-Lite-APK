@@ -98,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     // Pending export options for SAF
     private var pendingExportOptions: ConfigCrypto.ExportOptions? = null
 
+    @Volatile private var cachedCellIp: String = "-"
+    private var uiTickCount = 0
     private val handler = Handler(Looper.getMainLooper())
     private val uiTicker = object : Runnable {
         override fun run() {
@@ -259,6 +261,10 @@ class MainActivity : AppCompatActivity() {
                 panelUdp.visibility = if (tab.position == 0) View.VISIBLE else View.GONE
                 panelPing.visibility = if (tab.position == 1) View.VISIBLE else View.GONE
                 panelLog.visibility = if (tab.position == 2) View.VISIBLE else View.GONE
+                if (tab.position == 2) {
+                    lastLogHash = 0
+                    refreshLiveUi()
+                }
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
             override fun onTabReselected(tab: TabLayout.Tab) {}
@@ -524,7 +530,7 @@ class MainActivity : AppCompatActivity() {
             text = "Filter Aplikasi Bypass (${cfg.excludedApps.size} dipilih)"
             setOnClickListener { showSplitTunnelDialog() }
         }
-        box.addView(TextView(this).apply { text = "MTU (1200 - 1500)" })
+        box.addView(TextView(this).apply { text = "MTU (Default HTTP Custom: 1500)" })
         box.addView(etMtu)
         box.addView(btnApps)
 
@@ -536,6 +542,7 @@ class MainActivity : AppCompatActivity() {
                     mtu = etMtu.text.toString().toIntOrNull()?.coerceIn(1200, 1500) ?: 1500
                 )
                 UdpConfig.save(this, updated)
+                tvTweakSummary.text = updated.tweakSummary()
                 toast("VPN Settings disimpan")
             }
             .setNegativeButton("Batal", null)
@@ -745,12 +752,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAboutDialog() {
         AlertDialog.Builder(this)
-            .setTitle("UDP Lite + PingIP v4.7")
+            .setTitle("UDP Lite v1.0.2-Turbo + PingIP v4.7")
             .setMessage(
-                "Aplikasi gabungan ringan bebas iklan:\n\n" +
-                    "• Engine UDP: Hysteria v1.3.5 Core\n" +
-                    "• TUN Router: hev-socks5-tunnel (JNI)\n" +
-                    "• Auto Airplane: PingIP v4.7 (Root / Shizuku / Asisten)\n" +
+                "Aplikasi gabungan super ringan bebas iklan:\n\n" +
+                    "• Engine UDP: Hysteria v1.3.5 Core (MTU 1500 standar)\n" +
+                    "• TUN Router: hev-socks5-tunnel (JNI Turbo 64KB TCP / 512KB UDP)\n" +
+                    "• Auto Airplane: PingIP v4.7 (Hard-Timeout + NetworkCallback)\n" +
                     "• Config: Format .udpl (Open / Lock AES-256-GCM)\n" +
                     "• ShareNet: Hotspot Root, P2P Root & Proxy Socket Server"
             )
@@ -888,6 +895,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshLiveUi() {
+        uiTickCount++
         val vpnOn = UdpVpnService.isRunning
         btnConnect.text = if (vpnOn) "DISCONNECT" else "CONNECT"
         btnConnect.setTextColor(
@@ -897,18 +905,23 @@ class MainActivity : AppCompatActivity() {
         val (tx, rx) = UdpVpnService.getTrafficStats()
         tvUdpStats.text = "TX: ${fmtBytes(tx)}  |  RX: ${fmtBytes(rx)}"
 
-        val ipNow = if (PingService.isRunning) PingService.currentIp else NetworkUtils.getCellularIpv4()
+        if (!PingService.isRunning && (uiTickCount == 1 || uiTickCount % 3 == 0)) {
+            Thread { cachedCellIp = NetworkUtils.getCellularIpv4() }.start()
+        }
+        val ipNow = if (PingService.isRunning) PingService.currentIp else cachedCellIp
         tvPingSummary.text = "PingIP: ${PingService.statusText}  |  IP: $ipNow"
         tvPingDetailStatus.text = "PingIP v4.7: ${PingService.statusText}"
         tvPingCounters.text = "IP Seluler: $ipNow | Gagal: ${PingService.failCount} | Toggle: ${PingService.toggleCount}"
         btnPingToggle.text = if (PingService.isRunning) "STOP PINGIP" else "MULAI PINGIP"
 
-        val dump = LogBus.dump(logFilter)
-        val h = dump.hashCode()
-        if (h != lastLogHash) {
-            lastLogHash = h
-            tvLog.text = dump
-            svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
+        if (panelLog.visibility == View.VISIBLE) {
+            val dump = LogBus.dump(logFilter)
+            val h = dump.hashCode()
+            if (h != lastLogHash) {
+                lastLogHash = h
+                tvLog.text = dump
+                svLog.post { svLog.fullScroll(View.FOCUS_DOWN) }
+            }
         }
     }
 

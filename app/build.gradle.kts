@@ -11,8 +11,10 @@ android {
         applicationId = "com.udplite.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0-PingIP4.7"
+        versionCode = 3
+        versionName = "1.0.2-Turbo"
+
+        resourceConfigurations += listOf("en", "in")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -25,8 +27,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

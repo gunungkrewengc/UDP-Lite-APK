@@ -34,24 +34,43 @@ jobs:
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
             NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
           fi
+          rm -rf /tmp/sockstun
           git clone --recursive --depth 1 https://github.com/heiher/sockstun.git /tmp/sockstun
+
+          echo "=== Patching hev-jni.c -> hev/sockstun/TProxyService ==="
+          JNI_C=$(find /tmp/sockstun -name "hev-jni.c" | head -n 1)
+          if [ -n "$JNI_C" ]; then
+            sed -i 's|hev/htproxy|hev/sockstun|g' "$JNI_C"
+            grep -nE "PKGNAME|CLSNAME|TProxy|FindClass" "$JNI_C" || true
+          fi
+
           "$NDK_DIR/ndk-build" -C /tmp/sockstun/app/src/main/jni \
             NDK_PROJECT_PATH=/tmp/sockstun/app/src/main \
-            APP_ABI=arm64-v8a -j$(nproc)
+            APP_ABI=arm64-v8a \
+            "APP_CFLAGS+=-DPKGNAME=hev/sockstun -DCLSNAME=TProxyService" \
+            -j$(nproc)
+
           cp /tmp/sockstun/app/src/main/libs/arm64-v8a/libhev-socks5-tunnel.so \
             app/src/main/jniLibs/arm64-v8a/
-          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+          echo "=== Verifying JNI class string inside .so ==="
+          strings app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so | grep -E "TProxyService|TProxyStartService" || true
+          strings app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so | grep -q "hev/sockstun/TProxyService"
+          echo "VERIFIED: hev/sockstun/TProxyService OK"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Release APK
+      - name: Build Slim Release APK
         run: gradle assembleRelease
+
+      - name: Show APK size
+        run: ls -lh app/build/outputs/apk/release/app-release.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UDP-Lite-PingIP-v1.0-arm64
+          name: UDP-Lite-PingIP-v1.0.2-Turbo-arm64
           path: app/build/outputs/apk/release/app-release.apk

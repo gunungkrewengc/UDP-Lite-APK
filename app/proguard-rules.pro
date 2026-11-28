@@ -2,4 +2,8 @@
 -keep class com.udplite.app.ShellUserService { *; }
 -keep class com.udplite.app.IShellService { *; }
 -keep class com.udplite.app.IShellService$** { *; }
+-keep class com.udplite.app.PingAssistantService { *; }
+-keep class com.udplite.app.PingAssistantSessionService { *; }
+-keep class com.udplite.app.PingAssistantSession { *; }
 -keep class rikka.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
